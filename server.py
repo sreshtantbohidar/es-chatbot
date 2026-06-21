@@ -15,16 +15,16 @@ API:
 """
 import os, json, urllib.request
 from datetime import datetime
-from flask import Flask, request, jsonify, redirect, url_for
+from flask import Flask, request, jsonify, redirect, url_for, Response
 from flasgger import Swagger, swag_from
 from dotenv import load_dotenv
-from engine import ChatEngine, ChatRequest, ChatSession, EsConfig, FetchRequest, LlmConfig, make_es_client
+from engine import ChatEngine, ChatRequest, ChatSession, EsConfig, FetchRequest, LlmConfig, make_es_client, ProgressEvent, ChatResponse
 from categories import CATEGORY_LIST
 
 load_dotenv()
 
 ES_CONFIG = EsConfig(
-    hosts=os.getenv("ES_HOSTS", "http://192.168.1.16:9200"),
+    hosts=os.getenv("ES_HOSTS", "https://192.168.1.125:9200"),
     username=os.getenv("ES_USERNAME", "elastic"),
     password=os.getenv("ES_PASSWORD", ""),
 )
@@ -33,6 +33,10 @@ LLM_CONFIG = LlmConfig(
     api_key=os.getenv("LLM_API_KEY", "ollama"),
     model=os.getenv("LLM_MODEL"),
     timeout=int(os.getenv("LLM_TIMEOUT", "120")),
+    coder_model=os.getenv("LLM_CODER_MODEL", ""),
+    coder_timeout=int(os.getenv("LLM_CODER_TIMEOUT", "30")),
+    think_model=os.getenv("LLM_THINK_MODEL", ""),
+    think_timeout=int(os.getenv("LLM_THINK_TIMEOUT", "60")),
 )
 APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
 APP_PORT = int(os.getenv("APP_PORT", "8000"))
@@ -44,13 +48,19 @@ Swagger(app)
 # ── Session store ─────────────────────────────────────────────────
 _sessions: dict[str, ChatEngine] = {}
 
-def get_session(sid, max_turns=10, model=None):
+def get_session(sid, max_turns=10, model=None, coder_model=None, think_model=None):
     if not model:
         models = get_models()
         model = models[0]["name"] if models else None
     if sid not in _sessions:
-        cfg = LlmConfig(base_url=LLM_CONFIG.base_url, api_key=LLM_CONFIG.api_key,
-                        model=model, timeout=LLM_CONFIG.timeout)
+        cfg = LlmConfig(
+            base_url=LLM_CONFIG.base_url, api_key=LLM_CONFIG.api_key,
+            model=model, timeout=LLM_CONFIG.timeout,
+            coder_model=coder_model or LLM_CONFIG.coder_model,
+            coder_timeout=LLM_CONFIG.coder_timeout,
+            think_model=think_model or LLM_CONFIG.think_model,
+            think_timeout=LLM_CONFIG.think_timeout,
+        )
         _sessions[sid] = ChatEngine(es_client, cfg, session=ChatSession(max_turns=max_turns))
     elif model:
         _sessions[sid].model = model
@@ -63,7 +73,7 @@ def get_models():
         resp = urllib.request.urlopen(req, timeout=10)
         data = json.loads(resp.read().decode())
         return [{"name": m["name"], "size_gb": round(m.get("size", 0)/1e9, 1)} for m in data.get("models", [])]
-    except:
+    except Exception:
         return []
 
 # ── HTML base ─────────────────────────────────────────────────────
@@ -131,7 +141,7 @@ def render(content, notice=None, notice_type="info"):
     try:
         info = es_client.info()
         es_status = f'{info.get("cluster_name","?")} v{info.get("version",{}).get("number","?")}'
-    except:
+    except Exception:
         es_status = "ES unreachable"
     html = html.replace("{{ es_status }}", es_status)
     return html
@@ -148,6 +158,10 @@ def setup():
     if not any(m["name"] == default_model for m in llm_models):
         default_model = llm_models[0]["name"] if llm_models else ""
     model_opts = "".join(f'<option value="{m["name"]}"' + (' selected' if m["name"] == default_model else '') + f'>{m["name"]} ({m["size_gb"]} GB)</option>' for m in llm_models)
+    # Coder model options (same list, no default)
+    coder_opts = "".join(f'<option value="{m["name"]}">{m["name"]} ({m["size_gb"]} GB)</option>' for m in llm_models)
+    # Thinking model options (same list, no default)
+    think_opts = "".join(f'<option value="{m["name"]}">{m["name"]} ({m["size_gb"]} GB)</option>' for m in llm_models)
     cat_opts = "".join(f'<option value="{c}">{c}</option>' for c in CATEGORY_LIST)
     cat_chips = "".join(f'<span class="chip" onclick="setCat(\'{c}\')">{c}</span>' for c in CATEGORY_LIST[:6])
     now = datetime.now().strftime("%H%M%S")
@@ -171,10 +185,37 @@ def setup():
               </select>
             </div>
             <div>
-              <label>Model</label>
+              <label>💬 Chat Model</label>
               <select name="model">''' + model_opts + '''</select>
+              <div style="font-size:10px;color:#5a5e78;margin-top:2px">Main model for conversation and Q&A</div>
             </div>
           </div>
+          <details style="margin-bottom:12px">
+            <summary style="font-size:12px;color:#6c8cff;cursor:pointer;padding:4px 0">⚙️ Advanced: Code & Reasoning Models (optional)</summary>
+            <div style="margin-top:8px;padding:8px;background:#1c1f2e;border-radius:8px">
+              <div style="font-size:11px;color:#9498b0;margin-bottom:8px">
+                Optional specialist models. Leave empty to use the Chat Model for everything.
+              </div>
+              <div class="row">
+                <div>
+                  <label>🖥️ Code Generator</label>
+                  <select name="coder_model">
+                    <option value="">— Same as Chat Model —</option>
+                    ''' + coder_opts + '''
+                  </select>
+                  <div style="font-size:10px;color:#5a5e78;margin-top:2px">Generates Python code to filter/search data. Recommended: <code>deepseek-coder-v2:lite</code></div>
+                </div>
+                <div>
+                  <label>🧠 Reasoning Model</label>
+                  <select name="think_model">
+                    <option value="">— Same as Chat Model —</option>
+                    ''' + think_opts + '''
+                  </select>
+                  <div style="font-size:10px;color:#5a5e78;margin-top:2px">Formats complex answers. Recommended: <code>gemma4:12b</code></div>
+                </div>
+              </div>
+            </div>
+          </details>
           <div id="catSection">
             <label>Category</label>
             <select name="category" id="cat">''' + cat_opts + '''</select>
@@ -189,16 +230,14 @@ def setup():
             </div>
           </div>
           <div id="rawSection" style="display:none;margin-top:8px">
+            <label>Index Pattern</label>
+            <input type="text" name="raw_index" id="rawIndex" value="fatboy_data*" style="width:100%;background:#1c1f2e;border:1px solid #2a2d3e;color:#4ade80;padding:8px 10px;border-radius:8px;font-family:monospace;font-size:12px;outline:none;margin-bottom:8px" placeholder="fatboy_data*">
             <label>Raw Elasticsearch Query (JSON)</label>
-            <textarea name="raw_query" id="rawQuery" rows="6" style="width:100%;background:#1c1f2e;border:1px solid #2a2d3e;color:#4ade80;padding:10px;border-radius:8px;font-family:monospace;font-size:12px;resize:vertical;outline:none" placeholder='{"query":{"match_all":{}}}'></textarea>
-          </div>
-          <div class="row" style="margin-top:10px">
-            <div><label>Date From</label><input type="date" name="date_from"></div>
-            <div><label>Date To</label><input type="date" name="date_to"></div>
+            <textarea name="raw_query" id="rawQuery" rows="6" style="width:100%;background:#1c1f2e;border:1px solid #2a2d3e;color:#4ade80;padding:10px;border-radius:8px;font-family:monospace;font-size:12px;resize:vertical;outline:none">{"query":{"bool":{"must_not":[{"term":{"form_status":5}}]}}}</textarea>
           </div>
           <div class="row">
             <div><label>Session ID</label><input type="text" name="session_id" value="chat-''' + now + '''"></div>
-            <div><label>Max Turns</label><input type="number" name="max_turns" value="10" min="1" max="50"></div>
+            <div><label>Max Turns</label><input type="number" name="max_turns" value="10" min="1" max="50" readonly style="opacity:.6;cursor:not-allowed"></div>
           </div>
           <button class="btn" type="submit">🚀 Load Data & Start Chat</button>
         </form>
@@ -220,6 +259,7 @@ def setup():
         all: ''' + preset_all + ''',
       };
       document.getElementById('rawQuery').value=q[type]||q.all;
+      document.getElementById('rawIndex').value='fatboy_data*';
     }
     </script>'''
     return render(content)
@@ -230,25 +270,40 @@ def fetch_data():
     mode = request.form.get("mode", "category")
     category = request.form.get("category")
     model = request.form.get("model")
+    coder_model = request.form.get("coder_model", "")
+    think_model = request.form.get("think_model", "")
     date_from = request.form.get("date_from") or None
     date_to = request.form.get("date_to") or None
     max_turns = int(request.form.get("max_turns", 10))
     raw_query_str = request.form.get("raw_query", "").strip()
+    raw_index = request.form.get("raw_index", "").strip() or None
     if not sid:
         return render("", notice="Session ID is required", notice_type="err")
     try:
-        eng = get_session(sid, max_turns=max_turns, model=model)
-        if mode == "raw_query" and raw_query_str:
+        eng = get_session(sid, max_turns=max_turns, model=model,
+                          coder_model=coder_model or None, think_model=think_model or None)
+        if mode == "raw_query":
+            if not raw_query_str:
+                return render("", notice="Raw query is empty. Enter an ES query JSON.", notice_type="err")
             try:
                 raw_query = json.loads(raw_query_str)
             except json.JSONDecodeError as je:
                 return render("", notice=f"Invalid JSON in raw query: {je}", notice_type="err")
             result = eng.fetch_data(FetchRequest(mode="raw_query", raw_query=raw_query,
-                                  date_from=date_from, date_to=date_to))
+                                  raw_index=raw_index, date_from=date_from, date_to=date_to))
         else:
             result = eng.fetch_data(FetchRequest(mode="category", category=category,
                                   date_from=date_from, date_to=date_to))
-        return redirect(url_for("chat", session_id=sid))
+        # Show result summary then redirect to chat
+        notice = f"Loaded {result.total_hits} docs, {len(eng.store.documents)} stored"
+        if result.warnings:
+            notice += " | Warnings: " + "; ".join(result.warnings[:3])
+        return render(f'''<div class="c">
+          <div class="notice ok">{notice}</div>
+          <a href="/chat?session_id={sid}" style="display:block;text-align:center;margin-top:16px;padding:12px 24px;background:linear-gradient(135deg,#4a6cf7,#7c3aed);color:#fff;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">💬 Open Chat</a>
+          <p style="text-align:center;color:#5a5e78;font-size:12px;margin-top:8px">or wait 3 seconds to auto-redirect...</p>
+        </div>
+        <script>setTimeout(function(){{window.location.href="/chat?session_id={sid}"}},3000);</script>''')
     except Exception as e:
         return render("", notice=f"Error: {e}", notice_type="err")
 
@@ -263,41 +318,48 @@ def chat():
         for h in eng.session._history:
             q = h['question'].replace('<','&lt;').replace('>','&gt;')
             a = h['answer'][:500].replace('<','&lt;').replace('>','&gt;')
-            history_html += f'<div class="msg u"><div class="av">👤</div><div class="bubble">{q}</div></div>'
-            history_html += f'<div class="msg b"><div class="av">🤖</div><div class="bubble">{a}</div></div>'
-    info = f'{len(eng.store.documents)} docs · {eng.model} · {eng.session.turns_used}/{eng.session.max_turns} turns'
-    content = '''
-    <div class="chat-wrap">
-      <div style="font-size:11px;color:#5a5e78;padding:4px 0">''' + info + '''</div>
-      <div class="chat" id="chat">''' + history_html + '''</div>
-      <div class="input-row">
-        <textarea id="q" placeholder="Ask a question..." rows="1" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();ask()}"></textarea>
-        <button class="send" onclick="ask()">➤</button>
-      </div>
-    </div>
-    <script>
-    async function ask(){
-      const q=document.getElementById('q').value.trim();
-      if(!q)return;
-      document.getElementById('q').value='';
-      const c=document.getElementById('chat');
-      c.innerHTML+='<div class="msg u"><div class="av">👤</div><div class="bubble">'+q.replace(/</g,'&lt;')+'</div></div>';
-      c.innerHTML+='<div class="msg b" id="typing"><div class="av">🤖</div><div class="bubble">●●●</div></div>';
-      c.scrollTop=c.scrollHeight;
-      try{
-        const r=await fetch('/api/session/ask?session_id=''' + sid + '''',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q})});
-        const d=await r.json();
-        document.getElementById('typing').remove();
-        const nl=String.fromCharCode(10);
-        const a=(d.answer||'No answer').replace(/</g,'&lt;').replace(new RegExp(nl,'g'),'<br>');
-        c.innerHTML+='<div class="msg b"><div class="av">🤖</div><div class="bubble">'+a+'</div><div class="src">📄 '+d.sources_used+' sources</div></div>';
-      }catch(e){
-        document.getElementById('typing').remove();
-        c.innerHTML+='<div class="msg b"><div class="av">🤖</div><div class="bubble" style="color:#f87171">Error: '+e.message+'</div></div>';
-      }
-      c.scrollTop=c.scrollHeight;
-    }
-    </script>'''
+            history_html += '<div class="msg u"><div class="av">👤</div><div class="bubble">' + q + '</div></div>'
+            history_html += '<div class="msg b"><div class="av">🤖</div><div class="bubble">' + a + '</div></div>'
+    info = str(len(eng.store.documents)) + ' docs · ' + eng.model + ' · ' + str(eng.session.turns_used) + '/' + str(eng.session.max_turns) + ' turns'
+    
+    js = '<script>\n'
+    js += 'function term(m,c){var t=document.getElementById("terminal"),l=document.createElement("div");l.style.color=c||"#4ade80";l.textContent="> "+m;t.appendChild(l);t.scrollTop=t.scrollHeight;}\n'
+    js += 'function termClear(){document.getElementById("terminal").innerHTML="";}\n'
+    js += 'function ask(){\n'
+    js += '  var q=document.getElementById("q").value.trim();if(!q)return;\n'
+    js += '  document.getElementById("q").value="";\n'
+    js += '  var c=document.getElementById("chat");\n'
+    js += '  c.innerHTML+=\'<div class="msg u"><div class="av">👤</div><div class="bubble">\'+q.replace(/</g,"&lt;")+\'</div></div>\';\n'
+    js += '  c.innerHTML+=\'<div class="msg b" id="typing"><div class="av">🤖</div><div class="bubble" style="color:#6c8cff">●●●</div></div>\';\n'
+    js += '  c.scrollTop=c.scrollHeight;termClear();term("Analyzing...","#6c8cff");\n'
+    js += '  try{\n'
+    js += '    var url="/api/session/ask?session_id=' + sid + '&question="+encodeURIComponent(q)+"&stream=true&mediate=true";\n'
+    js += '    var es=new EventSource(url);\n'
+    js += '    es.addEventListener("progress",function(e){var d=JSON.parse(e.data);term(d.message,"#4ade80");});\n'
+    js += '    es.addEventListener("answer",function(e){\n'
+    js += '      var d=JSON.parse(e.data);document.getElementById("typing").remove();\n'
+    js += '      var a=(d.answer||"No answer").replace(/</g,"&lt;").replace(/\\n/g,"<br>");\n'
+    js += '      c.innerHTML+=\'<div class="msg b"><div class="av">🤖</div><div class="bubble">\'+a+\'</div><div class="src">📄 \'+d.sources_used+\' sources</div></div>\';\n'
+    js += '      term("Done — "+d.sources_used+" sources","#5a5e78");c.scrollTop=c.scrollHeight;es.close();\n'
+    js += '    });\n'
+    js += '    es.addEventListener("error",function(e){var d=JSON.parse(e.data);document.getElementById("typing").remove();term("Error: "+(d.error||"?"),"#f87171");es.close();});\n'
+    js += '    es.onerror=function(){try{document.getElementById("typing").remove();}catch(x){}term("Connection lost","#f87171");try{es.close();}catch(x){}};\n'
+    js += '  }catch(e){try{document.getElementById("typing").remove();}catch(x){}term("Error: "+e.message,"#f87171");}\n'
+    js += '  c.scrollTop=c.scrollHeight;\n'
+    js += '}\n'
+    js += '</script>'
+    
+    content = '<div class="chat-wrap">'
+    content += '<div style="font-size:11px;color:#5a5e78;padding:4px 0">' + info + '</div>'
+    content += '<div id="terminal" style="background:#0a0b10;border:1px solid #2a2d3e;border-radius:8px;padding:8px 12px;margin-bottom:8px;font-family:monospace;font-size:11px;color:#4ade80;min-height:40px;max-height:100px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;line-height:1.6">'
+    content += '<span style="color:#5a5e78"># Ready...</span></div>'
+    content += '<div class="chat" id="chat">' + history_html + '</div>'
+    content += '<div class="input-row">'
+    content += '<textarea id="q" placeholder="Ask a question..." rows="1" onkeydown="if(event.key===\'Enter\'&&!event.shiftKey){event.preventDefault();ask()}"></textarea>'
+    content += '<button class="send" onclick="ask()">➤</button>'
+    content += '</div></div>'
+    content += js
+    
     return render(content)
 
 # ── Docs redirect ─────────────────────────────────────────────────
@@ -351,9 +413,10 @@ def api_health():
     """
     try:
         info = es_client.info()
-        return jsonify({"status":"ok","es_cluster":info.get("cluster_name"),"es_version":info.get("version",{}).get("number"),"llm_model":LLM_CONFIG.model})
+        model = LLM_CONFIG.model or (get_models()[0]["name"] if get_models() else None)
+        return jsonify({"status":"ok","es_cluster":info.get("cluster_name"),"es_version":info.get("version",{}).get("number"),"llm_model":model})
     except Exception as e:
-        return jsonify({"status":f"degraded:{e}","llm_model":LLM_CONFIG.model})
+        return jsonify({"status":f"degraded:{e}","llm_model":LLM_CONFIG.model or "unavailable"})
 
 @app.get("/api/models")
 def api_models():
@@ -458,7 +521,8 @@ def api_create():
     sid = b.get("session_id")
     if not sid: return jsonify({"error":"session_id required"}),400
     if sid in _sessions: return jsonify({"error":"exists"}),409
-    get_session(sid, max_turns=b.get("max_turns",10), model=b.get("llm_model"))
+    get_session(sid, max_turns=b.get("max_turns",10), model=b.get("llm_model"),
+                coder_model=b.get("coder_model"), think_model=b.get("think_model"))
     return jsonify({"session_id":sid,"created_at":datetime.now().isoformat()})
 
 @app.post("/api/session/fetch")
@@ -536,13 +600,19 @@ def api_fetch():
         except json.JSONDecodeError as je:
             return jsonify({"error": f"Invalid JSON in raw query: {je}"}), 400
     try:
-        result = eng.fetch_data(FetchRequest(mode=b.get("mode","category"),category=b.get("category"),
-                              raw_query=raw_query,date_from=b.get("date_from"),date_to=b.get("date_to")))
-        return jsonify({"total_hits":result.total_hits,"documents_stored":len(eng.store.documents),"warnings":result.warnings})
+        result = eng.fetch_data(FetchRequest(
+            mode=b.get("mode", "category"),
+            category=b.get("category"),
+            raw_query=raw_query,
+            raw_index=b.get("raw_index"),
+            date_from=b.get("date_from"),
+            date_to=b.get("date_to"),
+        ))
+        return jsonify({"total_hits": result.total_hits, "documents_stored": len(eng.store.documents), "warnings": result.warnings})
     except Exception as e:
-        return jsonify({"error":str(e)}),500
+        return jsonify({"error": str(e)}), 500
 
-@app.post("/api/session/ask")
+@app.route("/api/session/ask", methods=["GET", "POST"])
 def api_ask():
     """
     Ask a question within a session
@@ -599,17 +669,67 @@ def api_ask():
     eng = _sessions.get(sid)
     if not eng: return jsonify({"error":"not found"}),404
     if not eng.store.is_loaded: return jsonify({"error":"no data loaded"}),400
-    b = _json_body()
-    if isinstance(b, tuple):
-        return b
-    question = b.get("question")
+
+    # Support both POST JSON body and GET query params (for SSE)
+    if request.method == 'GET':
+        question = request.args.get("question", "").strip()
+        want_sse = request.args.get("stream", "true").lower() == "true"
+        debug = request.args.get("debug", "false").lower() == "true"
+        mediate = request.args.get("mediate", "true").lower() == "true"
+    else:
+        b = _json_body()
+        if isinstance(b, tuple):
+            return b
+        question = b.get("question", "").strip()
+        want_sse = b.get("stream", True)
+        debug = b.get("debug", False)
+        mediate = b.get("mediate", True)
+
     if not question:
         return jsonify({"error": "question is required"}), 400
-    try:
-        result = eng.ask(ChatRequest(question=question), debug=b.get("debug",False), mediate=b.get("mediate",True))
-        return jsonify({"answer":result.answer,"sources_used":result.sources_used,"debug":result.debug})
-    except Exception as e:
-        return jsonify({"error":str(e)}),500
+
+    if not want_sse:
+        try:
+            result = eng.ask(ChatRequest(question=question), debug=debug, mediate=mediate)
+            return jsonify({"answer": result.answer, "sources_used": result.sources_used, "debug": result.debug})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    # SSE streaming path
+    import json as _json_mod
+
+    def _generate():
+        try:
+            for event in eng.ask_stream(
+                ChatRequest(question=question),
+                debug=debug,
+                mediate=mediate,
+            ):
+                if isinstance(event, ProgressEvent):
+                    payload = _json_mod.dumps({
+                        "type": "progress",
+                        "step": event.step,
+                        "total": event.total_steps,
+                        "message": event.message,
+                        "data": event.data,
+                    }, default=str)
+                    yield f"event: progress\ndata: {payload}\n\n"
+                elif isinstance(event, ChatResponse):
+                    payload = _json_mod.dumps({
+                        "type": "answer",
+                        "answer": event.answer,
+                        "sources_used": event.sources_used,
+                    }, default=str)
+                    yield f"event: answer\ndata: {payload}\n\n"
+        except Exception as e:
+            payload = _json_mod.dumps({"type": "error", "error": str(e)})
+            yield f"event: error\ndata: {payload}\n\n"
+
+    return Response(_generate(), mimetype="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    })
 
 @app.get("/api/session/status")
 def api_status():
@@ -822,4 +942,4 @@ def favicon():
 if __name__ == "__main__":
     print(f"ES Chatbot — http://localhost:{APP_PORT}")
     print(f"  ES: {ES_CONFIG.hosts}  LLM: {LLM_CONFIG.model} @ {LLM_CONFIG.base_url}")
-    app.run(host=APP_HOST, port=APP_PORT)
+    app.run(host=APP_HOST, port=APP_PORT, debug=True)

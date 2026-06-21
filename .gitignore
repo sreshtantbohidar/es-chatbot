@@ -1,0 +1,26 @@
+# Environment
+.env
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Hermes
+.hermes/
+
+# Old debug test files (keep only structured tests)
+tests/_*.py
+tests/test_*.py
+# Keep the comprehensive test files
+!tests/test_comprehensive.py
+!tests/test_response_quality.py
