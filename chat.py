@@ -2,9 +2,9 @@
 """
 Interactive CLI chat loop with conversation memory.
 """
-import sys, time
+import os, sys, time
 
-sys.path.insert(0, "/home/sresht/Documents/es_chatbot")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from engine import ChatEngine, FetchRequest, ChatRequest, EsConfig, LlmConfig, make_es_client, ChatSession
 
 ES_HOST = "http://192.168.1.16:9200"

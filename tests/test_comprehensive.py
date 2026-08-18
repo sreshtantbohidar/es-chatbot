@@ -248,66 +248,65 @@ class TestAPIEndpoints(unittest.TestCase):
         cleanup_session(sid)
 
     def test_09_session_status(self):
-        def test_16_session_status(self):
-            sid, _ = create_session()
-            r = requests.get(f"{BASE_URL}/api/session/status?session_id={sid}")
-            self.assertEqual(r.status_code, 200)
-            data = r.json()
-            self.assertEqual(data["session_id"], sid)
-            self.assertFalse(data["is_loaded"])
-            cleanup_session(sid)
+        sid, _ = create_session()
+        r = requests.get(f"{BASE_URL}/api/session/status?session_id={sid}")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(data["session_id"], sid)
+        self.assertFalse(data["is_loaded"])
+        cleanup_session(sid)
 
-        def test_17_session_status_not_found(self):
-            r = requests.get(f"{BASE_URL}/api/session/status?session_id=nonexistent-xyz")
-            self.assertEqual(r.status_code, 404)
+    def test_16_session_status_not_found(self):
+        r = requests.get(f"{BASE_URL}/api/session/status?session_id=nonexistent-xyz")
+        self.assertEqual(r.status_code, 404)
 
-        def test_18_session_reset(self):
-            sid, _ = create_session()
-            r = requests.post(f"{BASE_URL}/session/reset?session_id={sid}")
-            self.assertEqual(r.status_code, 200)
-            cleanup_session(sid)
+    def test_17_session_reset(self):
+        sid, _ = create_session()
+        r = requests.post(f"{BASE_URL}/session/reset?session_id={sid}")
+        self.assertEqual(r.status_code, 200)
+        cleanup_session(sid)
 
-        def test_19_session_delete(self):
-            sid, _ = create_session()
-            r = requests.delete(f"{BASE_URL}/session?session_id={sid}")
-            self.assertEqual(r.status_code, 200)
-            r2 = requests.get(f"{BASE_URL}/api/session/status?session_id={sid}")
-            self.assertEqual(r2.status_code, 404)
+    def test_18_session_delete(self):
+        sid, _ = create_session()
+        r = requests.delete(f"{BASE_URL}/session?session_id={sid}")
+        self.assertEqual(r.status_code, 200)
+        r2 = requests.get(f"{BASE_URL}/api/session/status?session_id={sid}")
+        self.assertEqual(r2.status_code, 404)
 
-        def test_20_one_shot_ask(self):
-            r = requests.post(f"{BASE_URL}/api/ask", json={
-                "question": "list top 3 locations",
-                "fetch": {
-                    "mode": "raw_query",
-                    "raw_query": {"query": {"bool": {"must_not": [{"term": {"form_status": 5}}]}}, "size": 3}
-                }
-            })
-            self.assertEqual(r.status_code, 200)
-            data = r.json()
-            self.assertIn("answer", data)
-            self.assertIn("sources_used", data)
-            self.assertGreater(len(data["answer"]), 0)
+    def test_19_one_shot_ask(self):
+        r = requests.post(f"{BASE_URL}/api/ask", json={
+            "question": "list top 3 locations",
+            "fetch": {
+                "mode": "raw_query",
+                "raw_query": {"query": {"bool": {"must_not": [{"term": {"form_status": 5}}]}}, "size": 3}
+            }
+        })
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertIn("answer", data)
+        self.assertIn("sources_used", data)
+        self.assertGreater(len(data["answer"]), 0)
 
-        def test_21_one_shot_empty_body(self):
-            r = requests.post(f"{BASE_URL}/api/ask", json={})
-            self.assertEqual(r.status_code, 400)
+    def test_20_one_shot_empty_body(self):
+        r = requests.post(f"{BASE_URL}/api/ask", json={})
+        self.assertEqual(r.status_code, 400)
 
-        def test_22_docs_redirect(self):
-            r = requests.get(f"{BASE_URL}/docs", allow_redirects=False)
-            self.assertEqual(r.status_code, 302)
-            self.assertIn("/apidocs/", r.headers.get("Location", ""))
+    def test_21_docs_redirect(self):
+        r = requests.get(f"{BASE_URL}/docs", allow_redirects=False)
+        self.assertEqual(r.status_code, 302)
+        self.assertIn("/apidocs/", r.headers.get("Location", ""))
 
-        def test_23_apidocs_renders(self):
-            r = requests.get(f"{BASE_URL}/apidocs/")
-            self.assertEqual(r.status_code, 200)
-            self.assertIn("swagger-ui", r.text.lower())
+    def test_22_apidocs_renders(self):
+        r = requests.get(f"{BASE_URL}/apidocs/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("swagger-ui", r.text.lower())
 
-        def test_24_spec_json(self):
-            r = requests.get(f"{BASE_URL}/apispec_1.json")
-            self.assertEqual(r.status_code, 200)
-            spec = r.json()
-            self.assertIn("paths", spec)
-            self.assertGreater(len(spec["paths"]), 0)
+    def test_23_spec_json(self):
+        r = requests.get(f"{BASE_URL}/apispec_1.json")
+        self.assertEqual(r.status_code, 200)
+        spec = r.json()
+        self.assertIn("paths", spec)
+        self.assertGreater(len(spec["paths"]), 0)
 
 
 # ─── Test: UI Rendering ──────────────────────────────────────────────
@@ -575,8 +574,9 @@ class TestResponseQuality(unittest.TestCase):
     def test_03_top_locations(self):
         """Should return top locations by count."""
         r = ask_question(self.sid, "what are the top 5 locations")
-        self._check_answer(r, min_length=200,
-            must_contain=["burang"],
+        # Compact formatted agg answer (no LLM) — 100 chars is enough to assert completeness
+        self._check_answer(r, min_length=100,
+            must_contain=["burang", "Top 5"],
             must_not_contain=["no data", "no specific mention"])
 
     # ── Detail Queries ──
@@ -764,8 +764,12 @@ class TestModelSelection(unittest.TestCase):
         """All LLM models from Ollama should be in dropdown."""
         r = requests.get(f"{BASE_URL}/")
         html = r.text
-        # Check for known LLM models
-        for model in ["llama3:8b-instruct-q8_0", "qwen2.5:14b", "gemma3:4b"]:
+        # Every model exposed by /api/models must appear in the dropdown
+        mr = requests.get(f"{BASE_URL}/api/models")
+        for m in mr.json().get("models", []):
+            self.assertIn(m["name"], html, f"Model {m['name']} missing from dropdown")
+        # Known LLM models expected on this deployment
+        for model in ["llama3:8b-instruct-q8_0", "qwen2.5:14b"]:
             self.assertIn(model, html, f"Model {model} missing from dropdown")
 
 

@@ -210,6 +210,9 @@ def list_models():
         data = json.loads(resp.read().decode())
         models = []
         for m in data.get("models", []):
+            # Exclude embedding models — only LLM chat models are selectable
+            if any(x in m["name"].lower() for x in ("embed", "bge-m3")):
+                continue
             models.append({
                 "name": m["name"],
                 "size_gb": round(m.get("size", 0) / 1e9, 1),
@@ -391,7 +394,7 @@ def one_shot_ask(payload: AskWithFetchPayload):
 import os as _os
 _CHAT_UI_PATH = _os.path.join(_os.path.dirname(__file__), "_chat_ui_html.py")
 if _os.path.exists(_CHAT_UI_PATH):
-    with open(_CHAT_UI_PATH) as _f:
+    with open(_CHAT_UI_PATH, encoding="utf-8") as _f:
         _raw = _f.read()
     # Extract the triple-quoted string value
     _start = _raw.index('CHAT_HTML = r"""') + len('CHAT_HTML = r"""')

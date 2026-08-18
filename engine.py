@@ -201,6 +201,35 @@ FIELDS_OF_INTEREST = {
 }
 
 
+# ── Focused retrieval fields ──────────────────────────────────────
+# Fields searched during re-retrieval, weighted by importance.
+# Description and entity-name fields matter most for relevance;
+# searching only these (instead of every field equally) keeps the
+# top hits focused on what the question is actually about.
+SEARCH_FIELDS = [
+    "description^3",
+    "name^2",
+    "location_name^2",
+    "general_area^2",
+    "enemy_formation_name^2",
+    "equipment_name^2",
+    "equipment_type^2",
+    "infra_name^2",
+    "infra_type^2",
+    "training_name^2",
+    "training_type^2",
+    "activity_name^2",
+    "activity_type^2",
+    "country_name^2",
+    "pass_name^2",
+    "form_title^2",
+    "remarks",
+    "comments",
+    "form_data_search",
+    "orignal_text",
+]
+
+
 # ── ES Client ─────────────────────────────────────────────────────
 
 def make_es_client(cfg: EsConfig) -> Elasticsearch:
@@ -260,6 +289,7 @@ def build_search_query(question: str, category: str | None,
                             "query": question,
                             "type": "phrase",
                             "boost": 3,
+                            "fields": SEARCH_FIELDS,
                         }
                     },
                     {
@@ -267,6 +297,7 @@ def build_search_query(question: str, category: str | None,
                             "query": question,
                             "type": "best_fields",
                             "fuzziness": "AUTO",
+                            "fields": SEARCH_FIELDS,
                         }
                     },
                 ],
@@ -449,10 +480,107 @@ class ChatEngine:
 
     # ── Re-retrieve relevant docs ─────────────────────────────────
 
+    _COMPARISON_RE = re.compile(
+        r"(?:compare|comparison|versus|\bvs\.?)\s+(?:the\s+)?(?:activity\s+levels?|activities|activity|infrastructure\s+developments?|infrastructure|data|information|documents?|forces?|locations?)?\s*(?:between\s+)?(.+?)\s+(?:and|vs\.?|versus|to)\s+(.+?)(?:\?|$)",
+        re.IGNORECASE,
+    )
+    _BETWEEN_ENTITIES_RE = re.compile(
+        r"\bbetween\s+(.+?)\s+(?:and|vs\.?|versus|to)\s+(.+?)(?:\?|$)",
+        re.IGNORECASE,
+    )
+    _MONTH_ONLY_RE = re.compile(r"^(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)$", re.IGNORECASE)
+
+    @staticmethod
+    def _extract_comparison_entities(question: str) -> list[str]:
+        """
+        Extract the two entities from comparison questions like
+        "compare activity levels between Urumqi and Karachi".
+        Returns [] for non-comparison questions, date ranges, etc.
+        """
+        ql = question.strip()
+        m = ChatEngine._COMPARISON_RE.search(ql) or ChatEngine._BETWEEN_ENTITIES_RE.search(ql)
+        if not m:
+            return []
+
+        def _clean(tok: str) -> str:
+            tok = re.sub(r"^(?:the\s+|at\s+|in\s+|for\s+|of\s+|near\s+)", "", tok.strip())
+            return tok.strip()
+
+        a, b = _clean(m.group(1)), _clean(m.group(2))
+        if len(a) < 2 or len(b) < 2 or a.lower() == b.lower():
+            return []
+        # Reject date ranges and month ranges (e.g. "between 2021 and 2023",
+        # "between January and March") — those are temporal, not entities.
+        is_date_a = bool(re.fullmatch(r"\d{4}|\d{1,2}[-/. ]\d{1,2}[-/. ]\d{4}", a)) or bool(ChatEngine._MONTH_ONLY_RE.match(a))
+        is_date_b = bool(re.fullmatch(r"\d{4}|\d{1,2}[-/. ]\d{1,2}[-/. ]\d{4}", b)) or bool(ChatEngine._MONTH_ONLY_RE.match(b))
+        if is_date_a or is_date_b:
+            return []
+        return [a, b]
+
+    def _retrieve_balanced(self, question: str, entities: list[str], size: int = 100) -> list[dict]:
+        """
+        Run one focused search per entity and interleave the results so each
+        entity is represented in the context. Used for comparison questions
+        where a single combined query would be dominated by one entity.
+        """
+        per_entity = max(10, size // max(1, len(entities)))
+        date_from = self.store.date_range.get("from") if self.store.date_range else None
+        date_to = self.store.date_range.get("to") if self.store.date_range else None
+        parsed_range = self._parse_date_range(question)
+
+        by_entity: list[list[dict]] = []
+        for ent in entities:
+            body = build_search_query(
+                question=ent,
+                category=self.store.category,
+                date_from=date_from,
+                date_to=date_to,
+                size=per_entity,
+            )
+            if parsed_range:
+                body["query"]["bool"].setdefault("filter", []).append(
+                    {"range": {"activity_date": parsed_range}}
+                )
+            hits: list[dict] = []
+            try:
+                resp = self.es.search(index=INDEX_PATTERN, body=body)
+                seen: set[str] = set()
+                for doc in resp["hits"]["hits"]:
+                    dh = str(doc.get("_source", {}).get("description_hash", ""))
+                    if not dh or dh not in seen:
+                        seen.add(dh)
+                        hits.append(doc)
+            except Exception:
+                pass
+            by_entity.append(hits)
+
+        # Interleave so both entities share the top of the context
+        merged: list[dict] = []
+        max_len = max((len(h) for h in by_entity), default=0)
+        for i in range(max_len):
+            for hits in by_entity:
+                if i < len(hits):
+                    merged.append(hits[i])
+
+        # Dedup across entities (a doc may match both)
+        seen_all: set[str] = set()
+        out: list[dict] = []
+        for doc in merged:
+            dh = str(doc.get("_source", {}).get("description_hash", ""))
+            if not dh or dh not in seen_all:
+                seen_all.add(dh)
+                out.append(doc)
+        return out[:size]
+
     def re_retrieve(self, question: str, size: int = 100) -> list[dict]:
         """Focused re-retrieval within the current session's scope. Deduped by description_hash."""
         if not self.store.is_loaded:
             return []
+        # Comparison questions get balanced, per-entity retrieval so one entity
+        # cannot dominate the context (e.g. "compare Urumqi and Karachi").
+        entities = self._extract_comparison_entities(question)
+        if len(entities) >= 2:
+            return self._retrieve_balanced(question, entities, size)
         body = build_search_query(
             question=question,
             category=self.store.category,
@@ -586,6 +714,8 @@ class ChatEngine:
     _AGG_FIELD_MAP = [
         # (search terms, es_field)
         (["location", "locations", "places", "areas", "where"], "location_name.keyword"),
+        (["country", "countries"], "country_name.keyword"),
+        (["pass", "passes", "mountain pass"], "pass_name.keyword"),
         (["formation", "formations", "enemy formation", "enemy formations"], "enemy_formation_name.keyword"),
         (["status", "disposition", "disposition status"], "disposition_status.keyword"),
         (["infra", "infrastructure", "infra type", "infrastructure type"], "infra_type.keyword"),
@@ -616,8 +746,11 @@ class ChatEngine:
                     top_n = int(m.group(1))
                 return ("TOP_N", field, top_n)
 
+        import re as _re
         for kw in ChatEngine._COUNT_KEYWORDS:
-            if kw in ql:
+            # Word-boundary matching: "count" must not match "countries",
+            # "account", etc.
+            if _re.search(rf"\b{kw}\b", ql):
                 field = ChatEngine._resolve_agg_field(ql)
                 return ("COUNT", field, None)
 
@@ -745,11 +878,11 @@ class ChatEngine:
                 try:
                     m1 = int(m1_str)
                 except ValueError:
-                    m1 = ChatEngine._MONTHS.get(m.lower(), 1)
+                    m1 = ChatEngine._MONTHS.get(m1_str.lower(), 1)
                 try:
                     m2 = int(m2_str)
                 except ValueError:
-                    m2 = ChatEngine._MONTHS.get(m2.lower(), 1)
+                    m2 = ChatEngine._MONTHS.get(m2_str.lower(), 1)
                 dt1 = datetime(y1, m1, int(d1_str))
                 dt2 = datetime(y2, m2, int(d2_str))
                 return {"gte": dt1.strftime("%Y-%m-%d"), "lte": dt2.strftime("%Y-%m-%d")}
@@ -764,7 +897,9 @@ class ChatEngine:
                 m1 = ChatEngine._MONTHS[m1_str.lower()]
                 m2 = ChatEngine._MONTHS[m2_str.lower()]
                 y1, y2 = int(y1_str), int(y2_str)
-                return {"gte": f"{y1:04d}-{m1:02d}-01", "lte": f"{y2:04d}-{m2:02d}-28"}
+                from calendar import monthrange as _mr
+                last2 = _mr(y2, m2)[1]
+                return {"gte": f"{y1:04d}-{m1:02d}-01", "lte": f"{y2:04d}-{m2:02d}-{last2:02d}"}
             except KeyError:
                 pass
 
@@ -777,7 +912,9 @@ class ChatEngine:
                 m1 = ChatEngine._MONTHS[m1_str.lower()]
                 m2 = ChatEngine._MONTHS[m2_str.lower()]
                 y = int(year_str) if year_str else now.year
-                return {"gte": f"{y:04d}-{m1:02d}-01", "lte": f"{y:04d}-{m2:02d}-28"}
+                from calendar import monthrange as _mr
+                last2 = _mr(y, m2)[1]
+                return {"gte": f"{y:04d}-{m1:02d}-01", "lte": f"{y:04d}-{m2:02d}-{last2:02d}"}
             except KeyError:
                 pass
 
@@ -855,6 +992,49 @@ class ChatEngine:
             return {"gte": f"{y:04d}-{q_start}", "lte": f"{y:04d}-{q_end}"}
 
         # ── Relative date patterns ──
+
+        # ── Bare calendar periods (run BEFORE the rolling-duration regexes) ──
+        # "last month", "next week", etc. refer to calendar periods, not rolling
+        # durations. The duration regexes below would otherwise treat them as
+        # "the last N days from now". Guards keep forms like "since last week"
+        # and "the last month" flowing through to the duration regexes below.
+        for _prefix, _period in (
+            ("last", "month"), ("last", "week"), ("last", "year"),
+            ("next", "month"), ("next", "week"), ("next", "year"),
+            ("last", "weekend"), ("next", "weekend"),
+        ):
+            m = re.search(rf"\b{_prefix}\s+{_period}\b", ql)
+            if not m:
+                continue
+            before = ql[:m.start()]
+            if re.search(r"(?:since|past|previous|prior)\s+$", before):
+                continue  # e.g. "since last week" -> rolling duration below
+            if re.search(r"\bthe\s+last\s+", ql[:m.end()]):
+                continue  # e.g. "in the last month" -> rolling duration below
+            if _period == "weekend":
+                if _prefix == "last":
+                    _sat = now - timedelta(days=now.weekday() + 2)
+                else:
+                    _sat = now + timedelta(days=(5 - now.weekday()) % 7 + 7)
+                return {"gte": _sat.strftime("%Y-%m-%d"), "lte": (_sat + timedelta(days=1)).strftime("%Y-%m-%d")}
+            if _period == "month":
+                if _prefix == "last":
+                    _end = now.replace(day=1) - timedelta(days=1)
+                    _start = _end.replace(day=1)
+                    return {"gte": _start.strftime("%Y-%m-%d"), "lte": _end.strftime("%Y-%m-%d")}
+                _nm = (now.replace(day=1) + timedelta(days=32)).replace(day=1)
+                from calendar import monthrange as _mr
+                _last = _mr(_nm.year, _nm.month)[1]
+                return {"gte": _nm.strftime("%Y-%m-%d"), "lte": f"{_nm.year:04d}-{_nm.month:02d}-{_last:02d}"}
+            if _period == "week":
+                if _prefix == "last":
+                    _monday = now - timedelta(days=now.weekday() + 7)
+                else:
+                    _monday = now - timedelta(days=now.weekday() - 7)
+                _sunday = _monday + timedelta(days=6)
+                return {"gte": _monday.strftime("%Y-%m-%d"), "lte": _sunday.strftime("%Y-%m-%d")}
+            _y = now.year - 1 if _prefix == "last" else now.year + 1
+            return {"gte": f"{_y:04d}-01-01", "lte": f"{_y:04d}-12-31"}
 
         # "since last X days/weeks/months/years" — supports word numbers like "six"
         m = re.search(r"since\s+(?:last|past|previous|prior)\s+(\d+|[a-z]+)?\s*(day|days|week|weeks|month|months|year|years|fortnight|half\s+year)", ql)
@@ -940,11 +1120,15 @@ class ChatEngine:
             yest = now - timedelta(days=1)
             return {"gte": yest.strftime("%Y-%m-%d"), "lte": yest.strftime("%Y-%m-%d")}
 
-        # "this month" / "this year" / "this week"
+        # "this month" / "this year" / "this week" / "this weekend"
         if "this month" in ql:
             return {"gte": f"{now.year:04d}-{now.month:02d}-01", "lte": "now"}
         if "this year" in ql or "ytd" in ql:
             return {"gte": f"{now.year:04d}-01-01", "lte": "now"}
+        # "this weekend" must be checked before "this week" ("weekend" contains "week")
+        if "this weekend" in ql:
+            saturday = now + timedelta(days=(5 - now.weekday()) % 7)
+            return {"gte": saturday.strftime("%Y-%m-%d"), "lte": (saturday + timedelta(days=1)).strftime("%Y-%m-%d")}
         if "this week" in ql or "wtd" in ql:
             monday = now - timedelta(days=now.weekday())
             return {"gte": monday.strftime("%Y-%m-%d"), "lte": "now"}
@@ -954,46 +1138,6 @@ class ChatEngine:
             q = (now.month - 1) // 3 + 1
             q_start = {1: "01-01", 2: "04-01", 3: "07-01", 4: "10-01"}[q]
             return {"gte": f"{now.year:04d}-{q_start}", "lte": "now"}
-
-        # "last month" / "last year" / "last week"
-        if "last month" in ql:
-            first_of_month = now.replace(day=1)
-            last_month_end = first_of_month - timedelta(days=1)
-            last_month_start = last_month_end.replace(day=1)
-            return {"gte": last_month_start.strftime("%Y-%m-%d"), "lte": last_month_end.strftime("%Y-%m-%d")}
-        if "last year" in ql:
-            return {"gte": f"{now.year - 1:04d}-01-01", "lte": f"{now.year - 1:04d}-12-31"}
-        if "last week" in ql:
-            monday = now - timedelta(days=now.weekday() + 7)
-            sunday = monday + timedelta(days=6)
-            return {"gte": monday.strftime("%Y-%m-%d"), "lte": sunday.strftime("%Y-%m-%d")}
-
-        # "next month" / "next year" / "next week"
-        if "next month" in ql:
-            if now.month == 12:
-                nm = now.replace(year=now.year + 1, month=1, day=1)
-            else:
-                nm = now.replace(month=now.month + 1, day=1)
-            from calendar import monthrange
-            last = monthrange(nm.year, nm.month)[1]
-            return {"gte": nm.strftime("%Y-%m-%d"), "lte": f"{nm.year:04d}-{nm.month:02d}-{last:02d}"}
-        if "next year" in ql:
-            return {"gte": f"{now.year + 1:04d}-01-01", "lte": f"{now.year + 1:04d}-12-31"}
-        if "next week" in ql:
-            monday = now - timedelta(days=now.weekday() - 7)
-            sunday = monday + timedelta(days=6)
-            return {"gte": monday.strftime("%Y-%m-%d"), "lte": sunday.strftime("%Y-%m-%d")}
-
-        # "this weekend" / "last weekend" / "next weekend"
-        if "this weekend" in ql:
-            saturday = now + timedelta(days=(5 - now.weekday()) % 7)
-            return {"gte": saturday.strftime("%Y-%m-%d"), "lte": (saturday + timedelta(days=1)).strftime("%Y-%m-%d")}
-        if "last weekend" in ql:
-            saturday = now - timedelta(days=now.weekday() + 2)
-            return {"gte": saturday.strftime("%Y-%m-%d"), "lte": (saturday + timedelta(days=1)).strftime("%Y-%m-%d")}
-        if "next weekend" in ql:
-            saturday = now + timedelta(days=(5 - now.weekday()) % 7 + 7)
-            return {"gte": saturday.strftime("%Y-%m-%d"), "lte": (saturday + timedelta(days=1)).strftime("%Y-%m-%d")}
 
         # "since Monday" / "since Tuesday" etc.
         m = re.search(r"since\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)", ql)
@@ -1097,7 +1241,9 @@ class ChatEngine:
             m1 = ChatEngine._MONTHS.get(m.group(1).lower())
             m2 = ChatEngine._MONTHS.get(m.group(2).lower())
             if m1 and m2:
-                return {"gte": f"{now.year:04d}-{m1:02d}-01", "lte": f"{now.year:04d}-{m2:02d}-28"}
+                from calendar import monthrange as _mr
+                last2 = _mr(now.year, m2)[1]
+                return {"gte": f"{now.year:04d}-{m1:02d}-01", "lte": f"{now.year:04d}-{m2:02d}-{last2:02d}"}
 
         return None
 
@@ -1327,7 +1473,12 @@ class ChatEngine:
                 }
         elif intent_type in ("LIST_UNIQUE", "TOP_N"):
             if agg_field:
-                size = top_n if intent_type == "TOP_N" and top_n else max_buckets
+                if intent_type == "TOP_N" and top_n:
+                    # Fetch extra buckets so null-like values (unknown, n/a, ...)
+                    # can be filtered out while still returning top_n real results.
+                    size = top_n * 5
+                else:
+                    size = max_buckets
                 body["aggs"] = {
                     "unique_values": {
                         "terms": {"field": agg_field, "size": size, "order": {"_count": "desc"}},
@@ -1371,7 +1522,7 @@ class ChatEngine:
             aggs = es_result.get("aggregations", {})
             if "unique_count" in aggs:
                 count = aggs["unique_count"]["value"]
-                return f"There are **{count} unique {field_display}s** across {total_hits} total documents."
+                return f"There are **{count} unique {_pluralize(field_display)}** across {total_hits} total documents."
             else:
                 return f"There are **{total_hits} total documents** matching the query."
 
@@ -1381,13 +1532,17 @@ class ChatEngine:
             if not buckets:
                 return f"No {field_display} values found in the data."
 
-            # Filter out null-like values for location fields
-            if agg_field and "location" in agg_field.lower():
-                buckets = [b for b in buckets if not _is_null_location(b.get("key", ""))]
-                if not buckets:
-                    return f"No meaningful {field_display} values found (all were null/empty)."
+            # Filter out null-like values (unknown, n/a, empty, ...) for any
+            # field — they pollute top-N and unique lists. Exact-set matching
+            # keeps real values like "unknown(attack helicopter)" intact.
+            buckets = [b for b in buckets if not _is_null_location(b.get("key", ""))]
+            if not buckets:
+                return f"No meaningful {field_display} values found (all were null/empty)."
+            if intent_type == "TOP_N" and top_n:
+                buckets = buckets[:top_n]
 
-            label = f"Top {len(buckets)} {field_display}s" if intent_type == "TOP_N" else f"Unique {field_display}s ({len(buckets)} total)"
+            plural = _pluralize(field_display)
+            label = f"Top {len(buckets)} {plural}" if intent_type == "TOP_N" else f"Unique {plural} ({len(buckets)} total)"
             lines = [f"**{label}** (out of {total_hits} documents):\n"]
             for b in buckets:
                 key = b.get("key", b.get("key_as_string", "?"))
@@ -1628,6 +1783,16 @@ class ChatEngine:
         date_str = _now.strftime("%B %d, %Y")
         field_display = agg_field.replace(".keyword", "").replace("_", " ")
 
+        # Drop null-like buckets (unknown, n/a, ...) before handing to the LLM,
+        # matching what _format_agg_answer does for small result sets.
+        buckets = [b for b in buckets if not _is_null_location(b.get("key", ""))]
+        if not buckets:
+            return ChatResponse(
+                answer=f"No meaningful {field_display} values found (all were null/empty).",
+                sources_used=0,
+                debug=resp.debug,
+            )
+
         # Split buckets into chunks of ~50
         chunk_size = 50
         chunks = [buckets[i:i + chunk_size] for i in range(0, len(buckets), chunk_size)]
@@ -1678,7 +1843,7 @@ class ChatEngine:
                 chunk_answer = _re.sub(r"<think>[\s\S]*?</think>", "", chunk_answer)
                 chunk_answer = _re.sub(r"</?think>", "", chunk_answer)
                 chunk_answer = _re.sub(
-                    r"(?im)^\s*(DATABASE CONTEXT|Current time|No relevant database|User question:|Database contains)\s*:.*", "", chunk_answer
+                    r"(?im)^\s*(DATABASE CONTEXT|Current time|No relevant database|User question:|Database contains)\s*:?.*", "", chunk_answer
                 )
                 chunk_answer = chunk_answer.strip()
                 all_answer_parts.append(chunk_answer)
@@ -1810,7 +1975,7 @@ class ChatEngine:
             resp = self._ask_direct(req.question, focused, total, debug)
         else:
             step += 1
-            chunks = [focused[i:i + DOCS_PER_CHUNK] for i in range(0, focused, DOCS_PER_CHUNK)]
+            chunks = [focused[i:i + DOCS_PER_CHUNK] for i in range(0, len(focused), DOCS_PER_CHUNK)]
             total_chunks = len(chunks)
             yield ProgressEvent(
                 "status",
@@ -1860,7 +2025,7 @@ class ChatEngine:
         """
         from engine import ProgressEvent  # avoid circular import
 
-        chunks = [docs[i:i + DOCS_PER_CHUNK] for i in range(0, docs, DOCS_PER_CHUNK)]
+        chunks = [docs[i:i + DOCS_PER_CHUNK] for i in range(0, len(docs), DOCS_PER_CHUNK)]
         total_chunks = len(chunks)
 
         insights = []
@@ -2330,10 +2495,10 @@ RULES:
         msg_parts.append(f"Current time: {time_str}, Date: {day_str}, {date_str}\n")
 
         if raw_answer and source_docs:
-            msg_parts.append(f"Database contains relevant information.\\n")
-            msg_parts.append(f"Database context:\\n{context_str}\\n")
+            msg_parts.append("Database contains relevant information.\n")
+            msg_parts.append(f"Database context:\n{context_str}\n")
         else:
-            msg_parts.append("No relevant database records found for this question.\\n")
+            msg_parts.append("No relevant database records found for this question.\n")
 
         # If context contains a pre-formatted aggregation list, output it directly
         # without re-summarizing — the list is already complete and formatted
@@ -2366,7 +2531,7 @@ RULES:
         answer = _re.sub(r"<think>[\s\S]*?</think>", "", answer)
         answer = _re.sub(r"</?think>", "", answer)
         answer = _re.sub(
-            r"(?im)^\s*(DATABASE CONTEXT|Current time|No relevant database|User question:|Database contains)\s*:.*", "", answer
+            r"(?im)^\s*(DATABASE CONTEXT|Current time|No relevant database|User question:|Database contains)\s*:?.*", "", answer
         )
         answer = answer.strip()
 
@@ -2391,7 +2556,7 @@ def _strip_llm_artifacts(text: str) -> str:
     text = _re.sub(r"</?think>", "", text)
     text = _re.sub(
         r"(?im)^\s*(DATABASE CONTEXT|Current time|No relevant database|"
-        r"User question:|Database contains|Previous conversation)\s*:.*", "", text
+        r"User question:|Database contains|Previous conversation)\s*:?.*", "", text
     )
     return text.strip()
 
@@ -2401,6 +2566,18 @@ def _is_null_location(value: str) -> bool:
         return True
     v = value.strip().lower()
     return v in _NULL_LOCATION_VALUES or len(v) < 2
+
+
+def _pluralize(word: str) -> str:
+    """Best-effort pluralization for human-readable labels (e.g. 'country' -> 'countries')."""
+    w = word.strip()
+    if not w:
+        return w
+    if w.endswith("y") and not w.endswith(("ay", "ey", "oy", "uy")):
+        return w[:-1] + "ies"
+    if w.endswith(("s", "x", "z", "ch", "sh")):
+        return w + "es"
+    return w + "s"
 
 def _flatten_source(source: dict, prefix: str = "") -> dict:
     flat = {}

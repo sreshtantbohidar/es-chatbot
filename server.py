@@ -62,7 +62,13 @@ def get_models():
         req = urllib.request.Request(f"{base}/api/tags")
         resp = urllib.request.urlopen(req, timeout=10)
         data = json.loads(resp.read().decode())
-        return [{"name": m["name"], "size_gb": round(m.get("size", 0)/1e9, 1)} for m in data.get("models", [])]
+        # Exclude embedding models — only LLM chat models are selectable
+        models = []
+        for m in data.get("models", []):
+            if any(x in m["name"].lower() for x in ("embed", "bge-m3")):
+                continue
+            models.append({"name": m["name"], "size_gb": round(m.get("size", 0)/1e9, 1)})
+        return models
     except:
         return []
 
@@ -242,7 +248,7 @@ def fetch_data():
             try:
                 raw_query = json.loads(raw_query_str)
             except json.JSONDecodeError as je:
-                return render("", notice=f"Invalid JSON in raw query: {je}", notice_type="err")
+                return render("", notice=f"Invalid JSON in raw query: {je}", notice_type="err"), 400
             result = eng.fetch_data(FetchRequest(mode="raw_query", raw_query=raw_query,
                                   date_from=date_from, date_to=date_to))
         else:

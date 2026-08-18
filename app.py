@@ -141,7 +141,8 @@ def fetch_data(payload: FetchPayload):
             documents_returned=len(result.documents),
             category=result.category,
             date_range=result.date_range,
-            chunks_total=result.chunks_total,
+            # FetchResult has no chunking metadata; report 0 for legacy field.
+            chunks_total=0,
             warnings=result.warnings,
         )
     except RuntimeError as e:

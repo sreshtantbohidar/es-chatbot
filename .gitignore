@@ -24,3 +24,4 @@ tests/test_*.py
 # Keep the comprehensive test files
 !tests/test_comprehensive.py
 !tests/test_response_quality.py
+!tests/test_offline_quality.py
